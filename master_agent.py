@@ -6,14 +6,15 @@ import pandas as pd
 from openai import OpenAI, OpenAIError
 
 from descriptive_agent import run_descriptive_agent
-from chart_agent import run_chart_agent
+from chart_agent import run_chart_agent, run_sampling_chart_agent
 from interpretation_agent import run_interpretation_agent
+from sampling_agent import run_sampling_agent
 
 
 MASTER_PROMPT = """
 You are the Master Agent for a CSV and Excel statistics assistant.
 
-You have two tools:
+You have three tools:
 
 1. inspect_dataset answers questions about the current dataset:
    - overview: row count, column count, or a general overview
@@ -31,6 +32,15 @@ You have two tools:
 
    If the user only requests a summary or a box plot, set
    interpret_box_plot to false. Other chart types are unsupported.
+
+3. delegate_sampling_distribution simulates and plots a sampling
+   distribution of the mean for one numeric column. Pass the exact
+   column name. Preserve requested sample sizes, repetitions, and seed.
+   Use null for unspecified settings. If the user requests sampling
+   without replacement or a statistic other than the mean, explain
+   that this version supports only sample means with replacement.
+   A histogram of the original column is a different request and is
+   not supported by this workflow.
 
 A request to "summarize the dataset" is a dataset overview.
 A request to "summarize Exam_Score" is a column summary.
@@ -78,6 +88,27 @@ DELEGATE_TOOL = {
             "interpret_box_plot": {"type": "boolean"},
         },
         "required": ["column", "include_box_plot", "interpret_box_plot"],
+        "additionalProperties": False,
+    },
+}
+
+SAMPLING_DELEGATE_TOOL = {
+    "type": "function",
+    "name": "delegate_sampling_distribution",
+    "description": "Simulate and plot a sampling distribution of the mean.",
+    "strict": True,
+    "parameters": {
+        "type": "object",
+        "properties": {
+            "column": {"type": "string"},
+            "sample_sizes": {
+                "type": ["array", "null"],
+                "items": {"type": "integer"},
+            },
+            "repetitions": {"type": ["integer", "null"]},
+            "seed": {"type": ["integer", "null"]},
+        },
+        "required": ["column", "sample_sizes", "repetitions", "seed"],
         "additionalProperties": False,
     },
 }
@@ -162,6 +193,74 @@ def format_inspection(profile: dict, topic: str) -> str:
     )
 
 
+
+def handle_sampling_request(
+    client: OpenAI,
+    model: str,
+    column: pd.Series,
+    arguments: dict,
+    report_progress: Callable[[str], None],
+) -> str | dict:
+    sample_sizes = arguments["sample_sizes"]
+    repetitions = arguments["repetitions"]
+    seed = arguments["seed"]
+
+    sample_sizes = [5, 20, 50] if sample_sizes is None else sample_sizes
+    repetitions = 2_000 if repetitions is None else repetitions
+    seed = 42 if seed is None else seed
+
+    report_progress("Handed off: Sampling Distribution Agent is simulating sample means.")
+
+    try:
+        result = run_sampling_agent(
+            client, model, column, sample_sizes, repetitions, seed
+        )
+    except ValueError:
+        report_progress("Failed: Sampling Distribution Agent could not run the simulation.")
+        raise
+
+    report_progress("Completed: Sampling Distribution Agent returned the sample means.")
+
+    lines = [
+        f"**Sampling distribution of the mean — `{result['column']}`**",
+        "",
+        f"Source mean: **{result['source_mean']:.2f}**. "
+        f"Rows used: **{result['rows_used']:,}**. "
+        f"Missing values excluded: **{result['missing_excluded']:,}**.",
+        "",
+        f"Draws used **replacement**, with **{result['repetitions']:,}** "
+        f"repetitions per sample size and seed **{result['seed']}**.",
+        "",
+    ]
+
+    for item in result["distributions"]:
+        lines.append(
+            f"- **n = {item['sample_size']}** · "
+            f"Mean of sample means: {item['mean_of_means']:.3f} · "
+            f"Simulated SE: {item['simulated_se']:.3f} · "
+            f"Theoretical SE: {item['theoretical_se']:.3f}"
+        )
+
+    answer = "\n".join(lines)
+
+    report_progress("Handed off: Chart Agent is plotting the sample means.")
+    try:
+        chart_png = run_sampling_chart_agent(client, model, result)
+    except (ValueError, OpenAIError):
+        report_progress("Failed: Chart Agent could not create the histogram.")
+        return answer + "\n\nThe simulation completed, but the histogram could not be created."
+
+    report_progress("Completed: Chart Agent returned the sampling histogram.")
+
+    return {
+        "text": answer,
+        "chart_png": chart_png,
+        "chart_caption": f"Sampling distributions of the mean for {result['column']}",
+        "chart_filename": f"{result['column']}_sampling_distribution.png",
+    }
+
+
+
 def handle_question(
     question: str,
     df: pd.DataFrame,
@@ -190,7 +289,7 @@ def handle_question(
             model=model,
             instructions=MASTER_PROMPT,
             input=json.dumps({"question": question, "columns": column_metadata}),
-            tools=[INSPECT_TOOL, DELEGATE_TOOL],
+            tools=[INSPECT_TOOL, DELEGATE_TOOL, SAMPLING_DELEGATE_TOOL],
             tool_choice="auto",
             parallel_tool_calls=False,
         )
@@ -217,7 +316,10 @@ def handle_question(
             report_progress("Completed: Dataset inspection.")
             return answer
 
-        if call.name != "delegate_descriptive_summary":
+        if call.name not in {
+            "delegate_descriptive_summary",
+            "delegate_sampling_distribution",
+        }:
             raise ValueError("The Master Agent returned an unexpected tool call.")
 
         column_name = arguments["column"]
@@ -233,6 +335,15 @@ def handle_question(
             return (
                 f"`{column_name}` is not numeric. "
                 "Choose a numeric column for mean, median, and mode."
+            )
+
+        if call.name == "delegate_sampling_distribution":
+            return handle_sampling_request(
+                client,
+                model,
+                df[selected_column],
+                arguments,
+                report_progress,
             )
 
         report_progress(

@@ -3,6 +3,8 @@ from io import BytesIO
 from matplotlib.figure import Figure
 from openai import OpenAI
 
+import numpy as np
+
 
 CHART_PROMPT = """
 You are the Chart Agent. The Master Agent has requested a box plot.
@@ -69,3 +71,83 @@ def run_chart_agent(
         raise ValueError("The Chart Agent did not request a box plot.")
 
     return render_box_plot(chart_request)
+
+
+RENDER_SAMPLING_HISTOGRAM_TOOL = {
+    "type": "function",
+    "name": "render_sampling_histogram",
+    "description": "Plot simulated sample means using shared histogram bins.",
+    "strict": True,
+    "parameters": {
+        "type": "object",
+        "properties": {},
+        "required": [],
+        "additionalProperties": False,
+    },
+}
+
+
+def render_sampling_histogram(result: dict) -> bytes:
+    distributions = result["distributions"]
+    bins = np.histogram_bin_edges(
+        np.concatenate([item["sample_means"] for item in distributions]),
+        bins=35,
+    )
+
+    figure = Figure(figsize=(8, 4.5), layout="constrained")
+    axis = figure.subplots()
+
+    for item in distributions:
+        axis.hist(
+            item["sample_means"],
+            bins=bins,
+            density=True,
+            histtype="step",
+            linewidth=2,
+            label=f"n = {item['sample_size']}",
+        )
+
+    axis.axvline(
+        result["source_mean"],
+        color="black",
+        linestyle="--",
+        linewidth=1.4,
+        label="Source mean",
+    )
+    axis.set_title(f"Sampling distributions of the mean — {result['column']}")
+    axis.set_xlabel("Sample mean")
+    axis.set_ylabel("Density")
+    axis.legend()
+    axis.grid(axis="y", alpha=0.2)
+
+    with BytesIO() as output:
+        figure.savefig(output, format="png", dpi=160)
+        return output.getvalue()
+
+
+def run_sampling_chart_agent(
+    client: OpenAI,
+    model: str,
+    result: dict,
+) -> bytes:
+    response = client.responses.create(
+        model=model,
+        instructions=(
+            "You are the Chart Agent. Request render_sampling_histogram "
+            "to plot the computed sample means supplied by the Master Agent."
+        ),
+        input=f"Plot the sampling distributions for {result['column']!r}.",
+        tools=[RENDER_SAMPLING_HISTOGRAM_TOOL],
+        tool_choice={"type": "function", "name": "render_sampling_histogram"},
+        parallel_tool_calls=False,
+    )
+
+    calls = [item for item in response.output if item.type == "function_call"]
+    if (
+        response.status != "completed"
+        or len(calls) != 1
+        or calls[0].name != "render_sampling_histogram"
+    ):
+        raise ValueError("The Chart Agent did not request a sampling histogram.")
+
+    return render_sampling_histogram(result)
