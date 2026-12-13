@@ -3,12 +3,7 @@ from pathlib import Path
 
 import pandas as pd
 import streamlit as st
-
 from dotenv import load_dotenv
-load_dotenv()
-
-import os
-os.environ['OPENAI_API_KEY'] = os.getenv('OPENAI_API_KEY')
 
 from master_agent import handle_question, inspect_dataset
 
@@ -36,11 +31,22 @@ def show_inspection(df: pd.DataFrame, profile: dict) -> None:
     st.dataframe(df.head(10), hide_index=True)
 
 
-def render_chat_content(message: dict) -> None:
+def render_chat_content(message: dict, message_index: int) -> None:
     st.markdown(message["content"])
 
-    if message.get("chart_png") is not None:
-        st.image(message["chart_png"], caption=message["chart_caption"])
+    chart_png = message.get("chart_png")
+    if chart_png is None:
+        return
+
+    st.image(chart_png, caption=message["chart_caption"])
+
+    st.download_button(
+        label="Download image",
+        data=chart_png,
+        file_name=message.get("chart_filename", "chart.png"),
+        mime="image/png",
+        key=f"download_chart_{message_index}",
+    )
 
 
 def show_chat(df: pd.DataFrame, profile: dict) -> None:
@@ -54,13 +60,13 @@ def show_chat(df: pd.DataFrame, profile: dict) -> None:
         st.caption(
             "Try: How many rows are there? · "
             "Which columns have missing values? · "
-            "Summarize Exam_Score and show me a box plot."
+            "Summarize Exam_Score, show a box plot, and interpret it."
         )
 
-    # Redraw both text and charts on every Streamlit rerun.
-    for message in messages:
+    # Redraw earlier messages and charts using their original indices.
+    for message_index, message in enumerate(messages):
         with st.chat_message(message["role"]):
-            render_chat_content(message)
+            render_chat_content(message, message_index)
 
     question = st.chat_input(
         "Ask the Master Agent about this dataset",
@@ -74,7 +80,7 @@ def show_chat(df: pd.DataFrame, profile: dict) -> None:
     messages.append(user_message)
 
     with st.chat_message("user"):
-        render_chat_content(user_message)
+        render_chat_content(user_message, len(messages) - 1)
 
     with st.chat_message("assistant"):
         status = st.status("Master Agent is working", expanded=True)
@@ -93,6 +99,7 @@ def show_chat(df: pd.DataFrame, profile: dict) -> None:
                 "content": answer["text"],
                 "chart_png": answer["chart_png"],
                 "chart_caption": answer["chart_caption"],
+                "chart_filename": answer.get("chart_filename", "chart.png"),
             }
         else:
             assistant_message = {
@@ -100,7 +107,8 @@ def show_chat(df: pd.DataFrame, profile: dict) -> None:
                 "content": answer,
             }
 
-        render_chat_content(assistant_message)
+        # The next list index is also the key used when this message is redrawn.
+        render_chat_content(assistant_message, len(messages))
 
     messages.append(assistant_message)
 
@@ -148,7 +156,6 @@ def main() -> None:
     file_hash = hashlib.sha256(uploaded_file.getvalue()).hexdigest()
     dataset_key = (uploaded_file.name, file_hash, sheet_name)
 
-    # Start a new chat when the selected file or worksheet changes.
     if st.session_state.get("active_dataset_key") != dataset_key:
         st.session_state["active_dataset_key"] = dataset_key
         st.session_state["chat_messages"] = []

@@ -7,6 +7,7 @@ from openai import OpenAI, OpenAIError
 
 from descriptive_agent import run_descriptive_agent
 from chart_agent import run_chart_agent
+from interpretation_agent import run_interpretation_agent
 
 
 MASTER_PROMPT = """
@@ -22,9 +23,14 @@ You have two tools:
 
 2. delegate_descriptive_summary handles mean, median, mode, and box plots
    for one numeric column. Pass the exact column name.
-   Set include_box_plot to true when the user requests a box plot or
-   box-and-whisker chart. Otherwise set it to false.
-   Other chart types are unsupported in this version.
+
+   Set include_box_plot to true when the user requests a box plot.
+   Set interpret_box_plot to true when the user asks to interpret or
+   explain the requested box plot. In that case, also set
+   include_box_plot to true.
+
+   If the user only requests a summary or a box plot, set
+   interpret_box_plot to false. Other chart types are unsupported.
 
 A request to "summarize the dataset" is a dataset overview.
 A request to "summarize Exam_Score" is a column summary.
@@ -69,8 +75,9 @@ DELEGATE_TOOL = {
         "properties": {
             "column": {"type": "string"},
             "include_box_plot": {"type": "boolean"},
+            "interpret_box_plot": {"type": "boolean"},
         },
-        "required": ["column", "include_box_plot"],
+        "required": ["column", "include_box_plot", "interpret_box_plot"],
         "additionalProperties": False,
     },
 }
@@ -232,12 +239,15 @@ def handle_question(
             f"Handed off: Descriptive Statistics Agent is summarizing `{column_name}`."
         )
 
+        interpret_box_plot = arguments["interpret_box_plot"]
+        include_box_plot = arguments["include_box_plot"] or interpret_box_plot
+
         try:
             result = run_descriptive_agent(
                 client,
                 model,
                 df[selected_column],
-                include_box_plot=arguments["include_box_plot"],
+                include_box_plot=include_box_plot,
             )
         except ValueError:
             report_progress("Failed: Descriptive Statistics Agent returned an error.")
@@ -268,16 +278,36 @@ def handle_question(
 
         report_progress("Completed: Chart Agent returned the box plot.")
 
-        answer += (
-            f"\n\n**Box plot:** {chart_request['outlier_count']:,} observations "
-            f"fall outside the 1.5 × IQR fences "
-            f"({chart_request['lower_fence']:.2f}, "
-            f"{chart_request['upper_fence']:.2f})."
-        )
+        if interpret_box_plot:
+            report_progress(
+                "Handed off: Interpretation Agent is explaining the box plot."
+            )
+
+            try:
+                interpretation = run_interpretation_agent(
+                    client,
+                    model,
+                    question,
+                    result,
+                    chart_request,
+                )
+            except (ValueError, OpenAIError):
+                report_progress(
+                    "Failed: Interpretation Agent could not explain the box plot."
+                )
+                answer += (
+                    "\n\nThe summary and box plot are ready. "
+                    "The interpretation could not be generated."
+                )
+            else:
+                report_progress("Completed: Interpretation Agent returned its explanation.")
+                answer += f"\n\n**Interpretation**\n\n{interpretation}"
+
         return {
             "text": answer,
             "chart_png": chart_png,
             "chart_caption": f"Box plot of {chart_request['column']}",
+            "chart_filename": f"{chart_request['column']}_box_plot.png",
         }
 
     except OpenAIError as exc:
