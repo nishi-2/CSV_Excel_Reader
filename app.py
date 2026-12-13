@@ -4,13 +4,13 @@ from pathlib import Path
 import pandas as pd
 import streamlit as st
 
-from master_agent import handle_question, inspect_dataset
-
 from dotenv import load_dotenv
 load_dotenv()
 
 import os
 os.environ['OPENAI_API_KEY'] = os.getenv('OPENAI_API_KEY')
+
+from master_agent import handle_question, inspect_dataset
 
 
 def show_inspection(df: pd.DataFrame, profile: dict) -> None:
@@ -36,6 +36,13 @@ def show_inspection(df: pd.DataFrame, profile: dict) -> None:
     st.dataframe(df.head(10), hide_index=True)
 
 
+def render_chat_content(message: dict) -> None:
+    st.markdown(message["content"])
+
+    if message.get("chart_png") is not None:
+        st.image(message["chart_png"], caption=message["chart_caption"])
+
+
 def show_chat(df: pd.DataFrame, profile: dict) -> None:
     with st.expander("Available columns"):
         for column in profile["columns"]:
@@ -45,14 +52,15 @@ def show_chat(df: pd.DataFrame, profile: dict) -> None:
 
     if not messages:
         st.caption(
-            "Try asking how many rows there are, which columns have missing "
-            "values, or what the median Exam_Score is."
+            "Try: How many rows are there? · "
+            "Which columns have missing values? · "
+            "Summarize Exam_Score and show me a box plot."
         )
 
-    # Streamlit reruns the script on each submission, so redraw earlier messages.
+    # Redraw both text and charts on every Streamlit rerun.
     for message in messages:
         with st.chat_message(message["role"]):
-            st.markdown(message["content"])
+            render_chat_content(message)
 
     question = st.chat_input(
         "Ask the Master Agent about this dataset",
@@ -62,29 +70,44 @@ def show_chat(df: pd.DataFrame, profile: dict) -> None:
     if not question or not question.strip():
         return
 
-    question = question.strip()
-    messages.append({"role": "user", "content": question})
+    user_message = {"role": "user", "content": question.strip()}
+    messages.append(user_message)
 
     with st.chat_message("user"):
-        st.markdown(question)
+        render_chat_content(user_message)
 
     with st.chat_message("assistant"):
         status = st.status("Master Agent is working", expanded=True)
 
         try:
-            answer = handle_question(question, df, status.write)
+            answer = handle_question(user_message["content"], df, status.write)
         except ValueError as exc:
             answer = str(exc)
             status.update(label="Request needs attention", state="error")
         else:
             status.update(label="Response ready", state="complete")
 
-        st.markdown(answer)
+        if isinstance(answer, dict):
+            assistant_message = {
+                "role": "assistant",
+                "content": answer["text"],
+                "chart_png": answer["chart_png"],
+                "chart_caption": answer["chart_caption"],
+            }
+        else:
+            assistant_message = {
+                "role": "assistant",
+                "content": answer,
+            }
 
-    messages.append({"role": "assistant", "content": answer})
+        render_chat_content(assistant_message)
+
+    messages.append(assistant_message)
 
 
 def main() -> None:
+    load_dotenv(Path(__file__).resolve().with_name(".env"))
+
     st.set_page_config(page_title="CSV and Excel Statistics Assistant")
     st.title("CSV and Excel Statistics Assistant")
 
@@ -125,7 +148,7 @@ def main() -> None:
     file_hash = hashlib.sha256(uploaded_file.getvalue()).hexdigest()
     dataset_key = (uploaded_file.name, file_hash, sheet_name)
 
-    # Clear the chat when the user deliberately changes the file or worksheet.
+    # Start a new chat when the selected file or worksheet changes.
     if st.session_state.get("active_dataset_key") != dataset_key:
         st.session_state["active_dataset_key"] = dataset_key
         st.session_state["chat_messages"] = []

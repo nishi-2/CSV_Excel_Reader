@@ -6,6 +6,7 @@ import pandas as pd
 from openai import OpenAI, OpenAIError
 
 from descriptive_agent import run_descriptive_agent
+from chart_agent import run_chart_agent
 
 
 MASTER_PROMPT = """
@@ -19,9 +20,11 @@ You have two tools:
    - missing: whether values are missing and where
    - duplicates: whether full rows are duplicated
 
-2. delegate_descriptive_summary calculates the mean, median, and mode
-   of one numeric column. Use it for requests for any of those measures
-   or a summary of one numeric column. Pass the exact column name.
+2. delegate_descriptive_summary handles mean, median, mode, and box plots
+   for one numeric column. Pass the exact column name.
+   Set include_box_plot to true when the user requests a box plot or
+   box-and-whisker chart. Otherwise set it to false.
+   Other chart types are unsupported in this version.
 
 A request to "summarize the dataset" is a dataset overview.
 A request to "summarize Exam_Score" is a column summary.
@@ -57,12 +60,17 @@ INSPECT_TOOL = {
 DELEGATE_TOOL = {
     "type": "function",
     "name": "delegate_descriptive_summary",
-    "description": "Send one numeric column to the Descriptive Statistics Agent.",
+    "description": (
+        "Summarize one numeric column and optionally create a box plot."
+    ),
     "strict": True,
     "parameters": {
         "type": "object",
-        "properties": {"column": {"type": "string"}},
-        "required": ["column"],
+        "properties": {
+            "column": {"type": "string"},
+            "include_box_plot": {"type": "boolean"},
+        },
+        "required": ["column", "include_box_plot"],
         "additionalProperties": False,
     },
 }
@@ -151,7 +159,7 @@ def handle_question(
     question: str,
     df: pd.DataFrame,
     report_progress: Callable[[str], None],
-) -> str:
+) -> str | dict:
     """Return a user-facing reply for the current dataset."""
     question = question.strip()
     if not question:
@@ -225,7 +233,12 @@ def handle_question(
         )
 
         try:
-            result = run_descriptive_agent(client, model, df[selected_column])
+            result = run_descriptive_agent(
+                client,
+                model,
+                df[selected_column],
+                include_box_plot=arguments["include_box_plot"],
+            )
         except ValueError:
             report_progress("Failed: Descriptive Statistics Agent returned an error.")
             raise
@@ -233,7 +246,7 @@ def handle_question(
         report_progress("Completed: Descriptive Statistics Agent returned the summary.")
         modes = ", ".join(map(str, result["modes"]))
 
-        return (
+        answer = (
             f"**Summary of `{result['column']}`**\n\n"
             f"- Mean: {result['mean']:.2f}\n"
             f"- Median: {result['median']:g}\n"
@@ -241,6 +254,31 @@ def handle_question(
             f"Rows used: {result['rows_used']:,}. "
             f"Missing values excluded: {result['missing_excluded']:,}."
         )
+
+        chart_request = result.get("chart_request")
+        if chart_request is None:
+            return answer
+
+        report_progress("Handed off: Chart Agent is creating the box plot.")
+        try:
+            chart_png = run_chart_agent(client, model, chart_request)
+        except (ValueError, OpenAIError):
+            report_progress("Failed: Chart Agent could not create the box plot.")
+            return answer + "\n\nThe summary is ready, but the box plot could not be created."
+
+        report_progress("Completed: Chart Agent returned the box plot.")
+
+        answer += (
+            f"\n\n**Box plot:** {chart_request['outlier_count']:,} observations "
+            f"fall outside the 1.5 × IQR fences "
+            f"({chart_request['lower_fence']:.2f}, "
+            f"{chart_request['upper_fence']:.2f})."
+        )
+        return {
+            "text": answer,
+            "chart_png": chart_png,
+            "chart_caption": f"Box plot of {chart_request['column']}",
+        }
 
     except OpenAIError as exc:
         report_progress(f"OpenAI request failed: {type(exc).__name__}.")

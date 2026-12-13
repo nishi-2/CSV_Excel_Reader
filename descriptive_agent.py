@@ -1,4 +1,5 @@
 import json
+import math
 
 import pandas as pd
 from openai import OpenAI
@@ -89,7 +90,46 @@ def summarize_numeric_column(column: pd.Series) -> dict:
     }
 
 
-def run_descriptive_agent(client: OpenAI, model: str, column: pd.Series,) -> dict:
+def prepare_box_plot(column: pd.Series) -> dict:
+    """Compute the values needed to draw a 1.5 × IQR box plot."""
+    values = column.dropna()
+
+    if values.empty:
+        raise ValueError(f"`{column.name}` has no non-missing values.")
+
+    if not all(math.isfinite(value) for value in values):
+        raise ValueError(f"`{column.name}` contains infinite values.")
+
+    quartiles = values.quantile([0.25, 0.50, 0.75], interpolation="linear")
+    q1 = float(quartiles.loc[0.25])
+    median = float(quartiles.loc[0.50])
+    q3 = float(quartiles.loc[0.75])
+
+    iqr = q3 - q1
+    lower_fence = q1 - 1.5 * iqr
+    upper_fence = q3 + 1.5 * iqr
+
+    inside = values.between(lower_fence, upper_fence)
+    within_fences = values[inside]
+
+    return {
+        "column": str(column.name),
+        "lower_fence": lower_fence,
+        "upper_fence": upper_fence,
+        "outlier_count": int((~inside).sum()),
+        "box": {
+            "label": str(column.name),
+            "q1": q1,
+            "med": median,
+            "q3": q3,
+            "whislo": float(within_fences.min()),
+            "whishi": float(within_fences.max()),
+            "fliers": values[~inside].tolist(),
+        },
+    }
+
+
+def run_descriptive_agent(client: OpenAI, model: str, column: pd.Series,*, include_box_plot: bool = False,) -> dict:
     """Run the specialist's tool call and return its final GPT response."""
     conversation = [
         {
@@ -170,4 +210,9 @@ def run_descriptive_agent(client: OpenAI, model: str, column: pd.Series,) -> dic
     ):
         raise ValueError("The specialist's final response differs from the tool result.")
 
-    return result["summary"]
+    summary = result["summary"]
+
+    if include_box_plot:
+        summary["chart_request"] = prepare_box_plot(column)
+
+    return summary
