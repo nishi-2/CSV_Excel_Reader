@@ -86,7 +86,12 @@ def show_chat(df: pd.DataFrame, profile: dict) -> None:
         status = st.status("Master Agent is working", expanded=True)
 
         try:
-            answer = handle_question(user_message["content"], df, status.write)
+            answer = handle_question(
+                        user_message["content"],
+                        df,
+                        status.write,
+                        previous_result=st.session_state.get("last_interpretation_context"),
+                    )
         except ValueError as exc:
             answer = str(exc)
             status.update(label="Request needs attention", state="error")
@@ -94,6 +99,8 @@ def show_chat(df: pd.DataFrame, profile: dict) -> None:
             status.update(label="Response ready", state="complete")
 
         if isinstance(answer, dict):
+            if answer.get("interpretation_context") is not None:
+                st.session_state["last_interpretation_context"] = answer["interpretation_context"]
             assistant_message = {
                 "role": "assistant",
                 "content": answer["text"],
@@ -159,6 +166,7 @@ def main() -> None:
     if st.session_state.get("active_dataset_key") != dataset_key:
         st.session_state["active_dataset_key"] = dataset_key
         st.session_state["chat_messages"] = []
+        st.session_state.pop("last_interpretation_context", None)
 
     profile = inspect_dataset(df)
     inspect_tab, chat_tab = st.tabs(
